@@ -30,7 +30,6 @@ jobs:
             sudo -n /usr/bin/python3 - <<'PY'
             import datetime,json,os,sqlite3,stat,subprocess
             from pathlib import Path
-            SHA="b9415c5ae4df8336d98b4dd1b910b979075b6e8f"
             def run(*cmd):
                 p=subprocess.run(cmd,capture_output=True,text=True,timeout=12)
                 return p.stdout.strip()
@@ -61,12 +60,16 @@ jobs:
             try:
                 ready=json.loads((alias/"HTTPX_RUNTIME_READY.json").read_text())
                 cwd=(proc/"cwd").resolve() if pid>0 and proc.exists() else Path("/")
+                resolved=alias.resolve() if alias.is_symlink() else Path("/")
+                name=resolved.name
                 release_ok=(
                     alias.is_symlink()
-                    and alias.resolve()==Path("/opt/fintual-httpx-releases")/SHA
-                    and ready.get("source_sha")==SHA
+                    and resolved.parent==Path("/opt/fintual-httpx-releases")
+                    and len(name)==40
+                    and all(c in "0123456789abcdef" for c in name)
+                    and ready.get("source_sha")==name
                     and ready.get("runtime_imports_verified") is True
-                    and cwd==alias.resolve()
+                    and cwd==resolved
                 )
             except (OSError,ValueError,KeyError):pass
             chrome=0

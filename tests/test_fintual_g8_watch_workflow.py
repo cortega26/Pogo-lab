@@ -7,6 +7,7 @@ local failures) produced no new owner notification.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 WORKFLOW = (
@@ -42,3 +43,8 @@ def test_probe_requires_a_fresh_execution_cycle() -> None:
     assert '"execution_fresh":execution_fresh' in text
     assert "FROM runs ORDER BY started_at DESC" in text
     assert "G8_CYCLE_AGE_SECONDS" in text
+
+
+def test_workflow_does_not_hardcode_a_release_sha() -> None:
+    """The deployed SHA changes on promotion; a constant caused a false alert."""
+    assert not re.search(r"\b[0-9a-f]{40}\b", _text())
