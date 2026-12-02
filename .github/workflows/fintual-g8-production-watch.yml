@@ -28,7 +28,7 @@ jobs:
           capture_stdout: false
           script: |
             sudo -n /usr/bin/python3 - <<'PY'
-            import json,os,sqlite3,stat,subprocess
+            import datetime,json,os,sqlite3,stat,subprocess
             from pathlib import Path
             SHA="b9415c5ae4df8336d98b4dd1b910b979075b6e8f"
             def run(*cmd):
@@ -94,6 +94,8 @@ jobs:
             recent_fills=0
             unknown=-1
             integrity=False
+            cycle_age=None
+            execution_fresh=False
             try:
                 db=Path("/var/lib/fintual-executor/state.sqlite3")
                 conn=sqlite3.connect(db.as_uri()+"?mode=ro",uri=True,timeout=6)
@@ -105,13 +107,23 @@ jobs:
                     recent_fills=conn.execute(
                         "SELECT COUNT(*) FROM fills WHERE recorded_at>=datetime('now','-75 minutes')"
                     ).fetchone()[0]
+                    # Process liveness alone cannot distinguish a working executor
+                    # from one that is active but no longer evaluating the strategy.
+                    last_run=conn.execute("SELECT started_at FROM runs ORDER BY started_at DESC LIMIT 1").fetchone()
+                    market=conn.execute("SELECT market_open FROM decisions ORDER BY decision_id DESC LIMIT 1").fetchone()
+                    if last_run and last_run[0]:
+                        started=datetime.datetime.fromisoformat(str(last_run[0]).replace("Z","+00:00"))
+                        if started.tzinfo is None:started=started.replace(tzinfo=datetime.timezone.utc)
+                        cycle_age=round((datetime.datetime.now(datetime.timezone.utc)-started).total_seconds(),1)
+                        market_open=bool(market[0]) if market else True
+                        execution_fresh=cycle_age<=(45*60 if market_open else 12*3600)
                 finally:conn.close()
-            except sqlite3.Error:pass
+            except (sqlite3.Error,ValueError):pass
             mem=int(next(row.split()[1] for row in Path("/proc/meminfo").read_text().splitlines() if row.startswith("MemAvailable:")))
             signals={
                 **units,"httpx_process":is_httpx,"release_exact":release_ok,
                 "no_resident_chrome":chrome==0,"ledger_integrity":integrity,
-                "no_uncertain_orders":unknown==0,
+                "no_uncertain_orders":unknown==0,"execution_fresh":execution_fresh,
             }
             status="HEALTHY" if all(signals.values()) else "ALERT"
             payload={
@@ -125,6 +137,8 @@ jobs:
                 "release_exact":release_ok,
                 "executor_active":units["executor_active"],
                 "httpx_process":is_httpx,
+                "execution_fresh":execution_fresh,
+                "last_cycle_age_seconds":cycle_age,
             }
             print("G8_STATUS="+status,flush=True)
             print("G8_CHECKS="+payload["checks"],flush=True)
@@ -132,6 +146,7 @@ jobs:
             print("G8_UNKNOWN_SUBMISSIONS="+str(unknown),flush=True)
             print("G8_NEW_HTTPX_FILLS="+("TRUE" if recent_fills>0 else "FALSE"),flush=True)
             print("G8_TOTAL_LOCAL_FILLS="+str(fills),flush=True)
+            print("G8_CYCLE_AGE_SECONDS="+str(cycle_age),flush=True)
             print("G8_MEM_AVAILABLE_KIB="+str(mem),flush=True)
             root=Path("/var/lib/fintual-executor/production-watch")
             root.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -171,29 +186,57 @@ jobs:
           checks=str(payload.get("checks","UNKNOWN"))
           bad=os.environ.get("RESULT")!="success" or status!="HEALTHY"
           first_fill=(not bad) and bool(payload.get("new_httpx_fills"))
-          if not bad and not first_fill:
+          repo=os.environ["GH_REPO"]
+          run_url=os.environ["GH_RUN"]
+          ALERT_TITLE="Fintual G8 ALERTA — ejecución HTTPX o Chrome residente"
+          def gh(*args):
+              p=subprocess.run(["gh",*args],capture_output=True,text=True,timeout=30)
+              if p.returncode:raise RuntimeError("Could not publish owner notification")
+              return p.stdout
+          def find_open(title):
+              # Only OPEN issues are deduplicated. The previous query matched
+              # closed issues too, so the closed October alert permanently
+              # swallowed every later incident and no owner notification was
+              # delivered. List instead of search: the search index lags
+              # recently created issues and produced a duplicate.
+              out=gh("issue","list","--repo",repo,"--state","open",
+                     "--limit","500","--json","number,title")
+              for issue in json.loads(out or "[]"):
+                  if issue.get("title")==title:return issue["number"]
+              return None
+          def details():
+              return (f"**Estado:** {status}\n**Comprobaciones:** {checks}"
+                      f"\n**Chrome residente:** {payload.get('resident_chrome_count','UNKNOWN')}"
+                      f"\n**Órdenes inciertas:** {payload.get('unknown_submissions','UNKNOWN')}"
+                      f"\n**Ciclo más reciente (s):** {payload.get('last_cycle_age_seconds','UNKNOWN')}"
+                      f"\n**Total fills locales:** {payload.get('total_local_fills','UNKNOWN')}"
+                      f"\n**Evidencia:** {run_url}")
+          alert=find_open(ALERT_TITLE)
+          if bad:
+              description=("Revisar estado de Oracle, sistema y ledger; NO restaurar una copia histórica sobre fills recientes.")
+              body=details()+f"\n\n{description}"
+              if alert:
+                  gh("issue","comment",str(alert),"--repo",repo,"--body",body)
+                  print(f"Owner alert updated on #{alert}")
+              else:
+                  out=gh("issue","create","--repo",repo,"--title",ALERT_TITLE,
+                         "--body",body,"--assignee","cortega26")
+                  print("Owner notification created:",out.strip())
+              raise SystemExit(1)
+          if alert:
+              gh("issue","close",str(alert),"--repo",repo,"--comment",
+                 f"Recuperado: G8 HEALTHY. Evidencia: {run_url}")
+              print(f"Owner alert closed: #{alert}")
+          if not first_fill:
               print("G8_STATUS_HEALTHY_NO_NEW_FINANCIAL_FILLS")
               raise SystemExit(0)
-          title=("Fintual G8 ALERTA — ejecución HTTPX o Chrome residente" if bad
-                 else "Fintual G8 — nuevos fills HTTPX (total local "+str(payload.get("total_local_fills","UNKNOWN"))+")")
-          description=("Revisar estado de Oracle, sistema y ledger; NO restaurar una copia histórica sobre fills recientes."
-              if bad else "Se registraron fills locales recientes (ventana de 75 minutos). Confirmar paridad con el historial real de Fintual mediante consulta autenticada de solo lectura; NO colocar una orden de prueba.")
-          def gh(*args):
-              p=subprocess.run(["gh","api",*args],capture_output=True,text=True,timeout=30)
-              if p.returncode:raise RuntimeError("Could not publish owner alert")
-              return json.loads(p.stdout)
-          repo=os.environ["GH_REPO"]
-          issues=gh(f"repos/{repo}/issues?state=all&per_page=100")
-          if any(i.get("title")==title for i in issues):
-              print("Existing owner notification, avoiding duplicates")
-              raise SystemExit(1 if bad else 0)
-          msg=(f"**Estado:** {status}\n**Comprobaciones:** {checks}"
-               f"\n**Chrome residente:** {payload.get('resident_chrome_count','UNKNOWN')}"
-               f"\n**Órdenes inciertas:** {payload.get('unknown_submissions','UNKNOWN')}"
-               f"\n**Total fills locales:** {payload.get('total_local_fills','UNKNOWN')}"
-               f"\n**Evidencia:** {os.environ['GH_RUN']}\n\n{description}")
-          report=gh("-X","POST",f"repos/{repo}/issues","-f","title="+title,
-                    "-f","body="+msg,"-f","assignees[]=cortega26")
-          print("Owner notification created:",report["html_url"])
-          if bad:raise SystemExit(1)
+          title="Fintual G8 — nuevos fills HTTPX (total local "+str(payload.get("total_local_fills","UNKNOWN"))+")"
+          existing=find_open(title)
+          if existing:
+              print(f"Existing fill notification #{existing}")
+              raise SystemExit(0)
+          description=("Se registraron fills locales recientes (ventana de 75 minutos). Confirmar paridad con el historial real de Fintual mediante consulta autenticada de solo lectura; NO colocar una orden de prueba.")
+          out=gh("issue","create","--repo",repo,"--title",title,
+                 "--body",details()+f"\n\n{description}","--assignee","cortega26")
+          print("Owner fill notification created:",out.strip())
           PY
